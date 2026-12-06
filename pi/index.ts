@@ -10,8 +10,11 @@ const validAlias = /^[a-z][a-z0-9-]{0,31}$/;
 // and gateways that inflate output/context make upstreams reject with 400.
 const MAX_OUTPUT_CEILING = 131072;
 const id = (alias: string) => alias === "default" ? "9router" : `9router-${alias}`;
-type State = { baseUrl?: string; profiles?: Record<string, { baseUrl: string }> };
+type CachedModels = { baseUrl: string; models: ProviderModelConfig[] };
+type State = { baseUrl?: string; profiles?: Record<string, { baseUrl: string }>; modelCache?: Record<string, CachedModels> };
 type RouterModel = { id: string; capabilities?: { vision?: boolean; reasoning?: boolean; contextWindow?: number; maxOutput?: number }; context_length?: number; max_completion_tokens?: number };
+
+const offline = () => /^(1|true|yes)$/i.test(process.env.PI_OFFLINE || "");
 
 export default async function (pi: ExtensionAPI) {
  const agentDir = process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent");
@@ -35,6 +38,27 @@ export default async function (pi: ExtensionAPI) {
  };
  const keys: Record<string, string | undefined> = {};
  const keyFor = (alias: string) => alias === "default" ? process.env.NINEROUTER_API_KEY || keys[alias] || storedKey(alias) : keys[alias] || storedKey(alias);
+ const known: Record<string, ProviderModelConfig[]> = {};
+ const cachedModels = (source: State, alias: string, url: string): ProviderModelConfig[] => {
+  const entry = source.modelCache?.[alias];
+  return entry?.baseUrl === url && Array.isArray(entry.models) ? entry.models : [];
+ };
+ const remember = (alias: string, url: string, models: ProviderModelConfig[]) => {
+  known[alias] = models;
+  try {
+   const current = load();
+   const previous = current.modelCache?.[alias];
+   if (previous?.baseUrl === url && JSON.stringify(previous.models) === JSON.stringify(models)) return;
+   save({ ...current, modelCache: { ...current.modelCache, [alias]: { baseUrl: url, models } } });
+  } catch { return; }
+ };
+ const forget = (alias: string) => {
+  delete known[alias];
+  const current = load();
+  if (!current.modelCache?.[alias]) return;
+  delete current.modelCache[alias];
+  save(current);
+ };
 
  async function discover(url: string, key?: string, signal?: AbortSignal): Promise<ProviderModelConfig[]> {
   const response = await fetch(`${url}/models`, { headers: key ? { Authorization: `Bearer ${key}` } : {}, signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(8000)]) : AbortSignal.timeout(8000) });
@@ -47,7 +71,7 @@ export default async function (pi: ExtensionAPI) {
   });
  }
  type LoginCallbacks = { onAuth: (info: { url: string; instructions?: string }) => void; onPrompt: (info: { message: string; placeholder?: string; allowEmpty?: boolean }) => Promise<string>; onProgress?: (message: string) => void; signal?: AbortSignal };
- const urls = () => ({ default: baseUrl, ...profiles });
+ const urls = (): Record<string, string> => ({ default: baseUrl, ...profiles });
  function register(alias: string, models: ProviderModelConfig[]) {
   const url = urls()[alias];
   const oauth = {
@@ -67,18 +91,29 @@ export default async function (pi: ExtensionAPI) {
     const found = await discover(endpoint, key, signal);
     if (alias === "default" && endpoint !== baseUrl) { save({ ...load(), baseUrl: endpoint }); baseUrl = endpoint; }
     keys[alias] = key;
+    remember(alias, endpoint, found);
     register(alias, found);
     return { access: key, refresh: key, expires: Number.MAX_SAFE_INTEGER };
    },
    async refreshToken(credentials: { access: string; refresh: string; expires: number }) { return credentials; },
    getApiKey(credentials: { access: string }) { return credentials.access; },
   };
-  pi.registerProvider(id(alias), { baseUrl: url, api: "openai-completions", authHeader: true, oauth, models, refreshModels: async (context) => discover(urls()[alias], keyFor(alias), context.signal) });
+  known[alias] = models;
+  const envKey = alias === "default" && process.env.NINEROUTER_API_KEY ? { apiKey: "$NINEROUTER_API_KEY" } : {};
+  pi.registerProvider(id(alias), {
+   baseUrl: url, api: "openai-completions", authHeader: true, ...envKey, oauth, models,
+   refreshModels: async (context) => {
+    const currentUrl = urls()[alias];
+    if (!context.allowNetwork || offline() || !currentUrl) return known[alias] ?? [];
+    const credential = context.credential as { key?: string; access?: string } | undefined;
+    const found = await discover(currentUrl, credential?.access || credential?.key || keyFor(alias), context.signal);
+    if (urls()[alias] !== currentUrl) return known[alias] ?? [];
+    remember(alias, currentUrl, found);
+    return found;
+   },
+  });
  }
- for (const alias of Object.keys(urls())) register(alias, []);
- await Promise.all(Object.entries(urls()).map(async ([alias, url]) => {
-  try { register(alias, await discover(url, keyFor(alias))); } catch { /* Keep login available when offline. */ }
- }));
+ for (const [alias, url] of Object.entries(urls())) register(alias, cachedModels(state, alias, url));
  pi.registerCommand("9router", {
   description: "Manage 9Router profiles and check connectivity",
   handler: async (_args, ctx) => {
@@ -103,7 +138,7 @@ export default async function (pi: ExtensionAPI) {
     if (alias === "default") { ctx.ui.notify("The default profile cannot be removed", "error"); return; }
     if (!await ctx.ui.confirm("Remove profile", `Remove ${alias}? Its credential remains until /logout ${id(alias)}.`)) return;
     const state = load(); if (state.profiles) delete state.profiles[alias]; save(state);
-    delete profiles[alias]; delete keys[alias]; pi.unregisterProvider(id(alias));
+    delete profiles[alias]; delete keys[alias]; forget(alias); pi.unregisterProvider(id(alias));
     ctx.ui.notify(`Removed ${alias}. Run /logout ${id(alias)} to clear its saved key.`, "info"); return;
    }
    if (action === "Update endpoint") {
@@ -112,7 +147,7 @@ export default async function (pi: ExtensionAPI) {
     if (alias === "default" && process.env.NINEROUTER_BASE_URL && normalize(process.env.NINEROUTER_BASE_URL) !== url) { ctx.ui.notify("Unset NINEROUTER_BASE_URL first", "error"); return; }
     const state = load(); if (alias === "default") state.baseUrl = url; else state.profiles = { ...state.profiles, [alias]: { baseUrl: url } }; save(state);
     if (alias === "default") baseUrl = url; else profiles[alias] = url;
-    try { register(alias, await discover(url, keyFor(alias))); ctx.ui.notify(`Updated ${id(alias)}`, "info"); }
+    try { const found = await discover(url, keyFor(alias)); remember(alias, url, found); register(alias, found); ctx.ui.notify(`Updated ${id(alias)}`, "info"); }
     catch (error) { register(alias, []); ctx.ui.notify(`Updated ${id(alias)}; probe failed: ${error}`, "warning"); }
     return;
    }
