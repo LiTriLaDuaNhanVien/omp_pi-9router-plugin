@@ -74,8 +74,16 @@ keeps the old key until you log in again. `PI_CODING_AGENT_DIR` changes the
 agent directory. `NINEROUTER_BASE_URL` and `NINEROUTER_API_KEY` affect only
 the default profile.
 
-Model discovery requires a working `/v1/models` endpoint. Login remains
-available if discovery fails at startup; retry after login or refresh models.
+Model discovery requires a working `/v1/models` endpoint. Startup does not
+wait for it: Pi starts with the last model list cached in
+`~/.pi/agent/9router.json` (`modelCache`, per profile and endpoint) and
+fetches a fresh list in the background (interactive and RPC modes). The new
+list replaces the cache. Login remains available if discovery fails. With
+`--offline` or `PI_OFFLINE=1` the extension makes no network request and uses
+only the cache. On a new install the cache is empty, so `--list-models` and
+`-p` show no 9Router models until one interactive session, `/login`, or
+`/9router` → Update endpoint has fetched the list. See
+[../docs/pi-startup-model-cache.md](../docs/pi-startup-model-cache.md).
 Pricing is reported as zero because 9Router does not supply reliable prices.
 
 ## Token-limit 400 errors
